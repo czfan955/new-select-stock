@@ -19,6 +19,15 @@ const pctOf = (p, prec) => (p - prec) / prec * 100;   // 相对昨收的涨幅�
 // 把半幅取成整齐的刻度步长（0.1 / 0.15 / 0.2 … 1 / 1.5 / 2 / 2.5 / 3 … ），纵轴上下各画两格
 const niceStep = x => { const m = Math.pow(10, Math.floor(Math.log10(x))); for (const c of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 15]) if (c * m >= x - 1e-9) return c * m; return 20 * m; };
 const fmtAxisPct = v => { const a = Math.abs(v); if (a < 0.005) return '0%'; return (v > 0 ? '+' : '-') + a.toFixed(2).replace(/\.?0+$/, '') + '%'; };
+// 分时横轴按交易时刻定位：09:30–11:30、13:00–15:00 各 120 分钟，午休折叠到中线，全日固定 240 分钟跨度。
+// 横坐标与“当天已有多少个点”无关：盘中查看最新交易日时分时线只走到当前时刻、右侧留白，不会把已有点拉伸到 15:00。
+const SESS_OPEN = 9 * 60 + 30, SESS_NOON = 11 * 60 + 30, SESS_PM = 13 * 60, SESS_MINUTES = 240;
+const timeFrac = hhmm => {
+  const s = ('0000' + hhmm).slice(-4), t = +s.slice(0, 2) * 60 + (+s.slice(2) || 0);
+  if (t <= SESS_NOON) return Math.max(0, (t - SESS_OPEN) / SESS_MINUTES);                       // 上午 0 → 0.5
+  if (t < SESS_PM) return 0.5;                                                                 // 午休贴中线
+  return Math.min(1, (SESS_NOON - SESS_OPEN + t - SESS_PM) / SESS_MINUTES);                    // 下午 0.5 → 1
+};
 
 function drawChart(cv, data) {
   const { ctx, W, H } = setupCanvas(cv);
@@ -40,7 +49,7 @@ function drawChart(cv, data) {
   }
   const stepPct = niceStep(Math.max(absMax, 0.2) / 2);
   const hi = prec * (1 + stepPct * 2 * 1.05 / 100), lo = prec * (1 - stepPct * 2 * 1.05 / 100);
-  const X = i => PR.x + PR.w * (n > 1 ? i / (n - 1) : 0);
+  const X = i => PR.x + PR.w * timeFrac(pts[i][0]);
   const Y = p => PR.y + PR.h * (hi - p) / (hi - lo);
   const up = css('--up'), down = css('--down'), ink3 = css('--ink-3'), line = css('--line');
   ctx.clearRect(0, 0, W, H);
@@ -54,7 +63,7 @@ function drawChart(cv, data) {
   // 成交量
   let vmax = 1; const vols = [];
   for (let i = 0; i < n; i++) { const v = i ? pts[i][2] - pts[i - 1][2] : pts[i][2]; vols.push(Math.max(0, v)); if (v > vmax) vmax = v; }
-  const bw = Math.max(1, PR.w / n - 1);
+  const bw = Math.max(1, PR.w / SESS_MINUTES - 1);   // 每分钟一格，柱宽不随当日点数变化
   for (let i = 0; i < n; i++) {
     const c = i === 0 ? (pts[0][1] >= prec ? up : down) : (pts[i][1] >= pts[i - 1][1] ? up : down);
     ctx.fillStyle = c; ctx.globalAlpha = .55; const h = vols[i] / vmax * VR.h; ctx.fillRect(X(i) - bw / 2, VR.y + VR.h - h, bw, h);
@@ -64,7 +73,7 @@ function drawChart(cv, data) {
   // 主力净流入（累计，右轴）
   if (flow) {
     const fl = flow.map(f => f[1]); let fmax = Math.max(1, ...fl.map(Math.abs)); const fy = v => PR.y + PR.h * (fmax - v) / (2 * fmax);
-    const fx = hhmm => { const i = pts.findIndex(p => p[0] >= hhmm); return i < 0 ? X(n - 1) : X(i); };
+    const fx = hhmm => PR.x + PR.w * timeFrac(hhmm);   // 同样按时刻定位（资金流时间可能略超前于分时缓存）
     ctx.setLineDash([]); ctx.strokeStyle = ink3; ctx.globalAlpha = .35; ctx.beginPath(); ctx.moveTo(PR.x, fy(0) + .5); ctx.lineTo(PR.x + PR.w, fy(0) + .5); ctx.stroke(); ctx.globalAlpha = 1;
     ctx.strokeStyle = css('--blue'); ctx.lineWidth = 1.2; ctx.beginPath();
     flow.forEach((f, i) => { const x = fx(f[0]), y = fy(f[1]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
@@ -127,7 +136,10 @@ function drawCrosshair(cv, e) {
   if (mx < ch.PR.x || mx > ch.PR.x + ch.PR.w) return;
   drawChart(cv, ch.data);
   const { ctx } = setupCanvas(cv);
-  const i = Math.round((mx - ch.PR.x) / ch.PR.w * (ch.n - 1)); const p = ch.pts[Math.max(0, Math.min(ch.n - 1, i))];
+  // 横轴按时刻定位（盘中右侧留白），不能按比例反推下标：取离鼠标最近的点
+  let i = 0, best = Infinity;
+  for (let k = 0; k < ch.n; k++) { const dx = Math.abs(ch.X(k) - mx); if (dx < best) { best = dx; i = k; } }
+  const p = ch.pts[i];
   const x = ch.X(i), y = ch.Y(p[1]);
   const ink = css('--ink'), panel = css('--panel'), line = css('--line-2');
   ctx.strokeStyle = ink; ctx.setLineDash([2, 2]); ctx.globalAlpha = .5; ctx.beginPath(); ctx.moveTo(x + .5, ch.PR.y); ctx.lineTo(x + .5, ch.PR.y + ch.PR.h + 20 + ch.VR.h); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
