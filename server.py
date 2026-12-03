@@ -29,7 +29,7 @@ import tencent as tx  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 REF_BOARD = "pt01801054"          # 小金属：用于探测可用交易日（腾讯资金流历史 tx.HIST_DAYS 个交易日）
 MAIN_PREFIX = ("sh60", "sz00")    # 主板：沪 60xxxx；深 00xxxx / 001 / 002 / 003（原中小板已并入主板）
-API_VERSION = 2                   # 页面启动时比对，防止改了代码但服务端未重启
+API_VERSION = 3                   # 页面启动时比对，防止改了代码但服务端未重启
 VERBOSE = False
 
 # ------------------------------------------------------------------ 进度（供前端轮询）
@@ -275,7 +275,7 @@ def ranking_symbols(stocks_data, top=5):
 
 
 def build_export_folder(date, current_code, open_folder=True):
-    """在项目目录生成 导出_<日期>_<时间>/：index.html（与页面同份）+ chart.js + data.js（124 个行业与成分股）+ CSV/JSON。
+    """在项目目录生成 <YYYYMM>/导出_<日期>_<时间>/（按所选日期的月份归档）：index.html（与页面同份）+ chart.js + data.js（124 个行业与成分股）+ CSV/JSON。
     历史日期逐股取数成本高，仅导出净额前 30 的行业 + 当前行业；最新交易日全量。"""
     t0 = time.time()
     cal = check_date(date)
@@ -326,20 +326,26 @@ def build_export_folder(date, current_code, open_folder=True):
 
 
 def prune_exports(keep=10):
-    """只保留最近 keep 个导出文件夹，避免服务器上越积越多。"""
+    """每个月份文件夹（<YYYYMM>/）内只保留最近 keep 个导出文件夹，空月份文件夹一并删除，避免服务器上越积越多。
+    项目根目录下早期未归档的 导出_* 文件夹不在此列（不动）。"""
     try:
-        dirs = sorted(d for d in os.listdir(HERE) if re.match(r"^导出_\d{8}_\d{4}$", d) and os.path.isdir(os.path.join(HERE, d)))
-        for d in dirs[:-keep] if len(dirs) > keep else []:
-            shutil.rmtree(os.path.join(HERE, d), ignore_errors=True)
+        for d in sorted(os.listdir(HERE)):
+            month_path = os.path.join(HERE, d)
+            if not (exporter.MONTH_RE.match(d) and os.path.isdir(month_path)):
+                continue
+            dirs = sorted(x for x in os.listdir(month_path)
+                          if exporter.FOLDER_RE.match(x) and os.path.isdir(os.path.join(month_path, x)))
+            for x in dirs[:-keep] if len(dirs) > keep else []:
+                shutil.rmtree(os.path.join(month_path, x), ignore_errors=True)
+            if not os.listdir(month_path):               # 只删空目录（os.rmdir），月份文件夹里有其他文件时保留
+                os.rmdir(month_path)
     except Exception:  # noqa: BLE001
         pass
 
 
 def zip_export_folder(name):
-    """把某个导出文件夹打包为 zip 字节流（远程部署时下载用）。"""
-    if not re.match(r"^导出_\d{8}_\d{4}$", name or ""):
-        raise ValueError("导出文件夹名不合法")
-    src = os.path.join(HERE, name)
+    """把某个导出文件夹打包为 zip 字节流（远程部署时下载用）。文件夹在 <项目>/<YYYYMM>/ 下，月份由文件夹名推出。"""
+    src = exporter.resolve_folder(HERE, name)
     if not os.path.isdir(src):
         raise ValueError(f"导出文件夹不存在：{name}")
     import io
@@ -349,7 +355,7 @@ def zip_export_folder(name):
         for root, _, files in os.walk(src):
             for fn in files:
                 full = os.path.join(root, fn)
-                zf.write(full, os.path.join(name, os.path.relpath(full, src)))
+                zf.write(full, os.path.join(name, os.path.relpath(full, src)))   # zip 内以导出文件夹名为根，不含月份文件夹
     return buf.getvalue(), name + ".zip"
 
 

@@ -214,7 +214,7 @@ td.metric,th.metric{background:#F6EBD3}
     <div class="spacer"></div>
     <label class="field">日期 <select id="date" aria-label="选择交易日"></select></label>
     <span class="asof" id="asof"></span>
-    <button class="ghost" id="export" title="在项目目录生成导出文件夹：与页面同份的离线网页（可切换行业）+ CSV/JSON">导出</button>
+    <button class="ghost" id="export" title="在项目目录按所选日期的月份归档：<YYYYMM>/导出_<日期>_<时分>/（如 202612/导出_20261203_1519），内含与页面同份的离线网页（可切换行业）+ CSV/JSON">导出</button>
     <button class="ghost" id="refresh" title="清除本地缓存并重新向腾讯拉取">重新拉取</button>
   </div>
 </header>
@@ -250,6 +250,7 @@ td.metric,th.metric{background:#F6EBD3}
       <span class="f">涨幅 <input type="number" id="f-pct-min" placeholder="最小" step="0.1">% ～ <input type="number" id="f-pct-max" placeholder="最大" step="0.1">%</span>
       <span class="f">量比 ≥ <input type="number" id="f-lb" placeholder="不限" step="0.1"></span>
       <span class="f">成交额 ≥ <input type="number" id="f-amt" placeholder="不限" step="1">亿</span>
+      <span class="f" title="流通市值区间（亿），留空表示不限">流通市值 <input type="number" id="f-ltsz-min" placeholder="最小" step="1">～ <input type="number" id="f-ltsz-max" placeholder="最大" step="1">亿</span>
       <label class="f"><input type="checkbox" id="f-netpos"> 主力净额为正</label>
       <span class="count" id="f-count"></span>
       <button class="ghost rst" id="f-reset">重置筛选</button>
@@ -312,7 +313,7 @@ const state = {
   industries: [], indMeta: null, showAllInd: false,
   indFilter: { q: '', net: null, pct: null },          // 行业筛选：关键字 / 净额≥亿 / 涨幅≥%
   industry: null, stocks: null, // stocks = /api/industry 返回
-  filters: { pctMin: null, pctMax: null, lb: null, amt: null, netPos: false },
+  filters: { pctMin: null, pctMax: null, lb: null, amt: null, ltszMin: null, ltszMax: null, netPos: false },
   sort: { key: 'net', dir: -1 },
   token: 0, // 请求序号，丢弃过期响应
 };
@@ -452,8 +453,9 @@ function init() {
   const f = state.filters;
   const bind = (id, key, scale = 1) => { $(id).addEventListener('input', () => { const v = $(id).value; f[key] = v === '' ? null : (+v) * scale; scheduleFilter(); }); };
   bind('#f-pct-min', 'pctMin'); bind('#f-pct-max', 'pctMax'); bind('#f-lb', 'lb'); bind('#f-amt', 'amt', 1e8);
+  bind('#f-ltsz-min', 'ltszMin', 1e8); bind('#f-ltsz-max', 'ltszMax', 1e8);
   $('#f-netpos').addEventListener('change', e => { f.netPos = e.target.checked; scheduleFilter(); });
-  $('#f-reset').onclick = () => { $('#f-pct-min').value = ''; $('#f-pct-max').value = ''; $('#f-lb').value = ''; $('#f-amt').value = ''; $('#f-netpos').checked = false; Object.assign(f, { pctMin: null, pctMax: null, lb: null, amt: null, netPos: false }); renderStocks(); };
+  $('#f-reset').onclick = () => { $('#f-pct-min').value = ''; $('#f-pct-max').value = ''; $('#f-lb').value = ''; $('#f-amt').value = ''; $('#f-ltsz-min').value = ''; $('#f-ltsz-max').value = ''; $('#f-netpos').checked = false; Object.assign(f, { pctMin: null, pctMax: null, lb: null, amt: null, ltszMin: null, ltszMax: null, netPos: false }); renderStocks(); };
   $('#date').addEventListener('change', e => { state.date = e.target.value; loadIndustries(); });   // 保留已选行业
   hoverBindings();
   checkServerVersion();
@@ -462,7 +464,7 @@ function init() {
   loadCalendar(false);
 }
 
-const API_VERSION = 2;
+const API_VERSION = 3;
 async function checkServerVersion() {
   try {
     const j = await api('/api/status');
@@ -688,6 +690,8 @@ function filtered() {
     (f.pctMax == null || (s.pct != null && s.pct <= f.pctMax)) &&
     (f.lb == null || (s.lb != null && s.lb >= f.lb)) &&
     (f.amt == null || (s.amount != null && s.amount >= f.amt)) &&
+    (f.ltszMin == null || (s.ltsz != null && s.ltsz >= f.ltszMin)) &&
+    (f.ltszMax == null || (s.ltsz != null && s.ltsz <= f.ltszMax)) &&
     (!f.netPos || (s.net != null && s.net > 0)));
 }
 let filterTimer = null;
@@ -916,13 +920,15 @@ function renderIndustryPanel(data, ind, el) {
 
 // 左：所选日期分时（+ 主力净流入累计线，仅最新交易日有）；右：下一交易日分时。
 // 没有下一交易日时收成单图；两日都超出腾讯 5 日分时保留范围时合并为一张双高亮日 K。
+// 流通市值：左图（所选日期）直接取成分股数据（历史日期服务端已按价格折算）；右图（次日）按 当日流通市值 × 次日收盘 ÷ 当日收盘 近似
+const ltszOf = (s, close, baseClose) => (s && s.ltsz != null && close && baseClose ? s.ltsz * close / baseClose : null);
 function renderPanels(data, s, tr) {
   const pop = $('#pop');
   const bothDaily = data.next && !data.minute && !data.next.minute && data.bar && data.next.bar;
   if (!data.next || bothDaily) {
     pop.classList.add('single');
     $('#pan-right').hidden = true;
-    renderPanel('left', data, data.flow, s, { showStock: true, daily: data.daily });
+    renderPanel('left', data, data.flow, s, { showStock: true, daily: data.daily, ltsz: s ? s.ltsz : null });
     if (data.next === undefined) { renderPanelRightStub(); return; }
     if (!data.next) {
       pop.classList.add('single');
@@ -939,14 +945,15 @@ function renderPanels(data, s, tr) {
       ['当日收', `${fmtNum(data.close)} ${sp(cls(data.pct), fmtPct(data.pct))}`],
       ['次日收', `${fmtNum(data.next.close)} ${sp(cls(data.next.pct), fmtPct(data.next.pct))}`],
       ['当日主力净额', fmtSignedYi(data.net != null ? data.net : s && s.net)], ['次日主力净额', fmtSignedYi(data.next.net)],
+      ['当日流通市值', s && s.ltsz != null ? fmtYi(s.ltsz) : '—'],
       ['次日成交额', data.next.amount == null ? '—' : fmtYi(data.next.amount)], ['次日换手', b.turnover == null ? '—' : b.turnover + '%'],
     ].map(([k, v]) => `<span>${k}<b class="${k.includes('主力') ? cls(parseFloat(v)) : ''}">${v}</b></span>`).join('');
     positionPopover(tr);
     return;
   }
   $('#pan-right').hidden = false;
-  renderPanel('left', data, data.flow, s, { showStock: true, daily: data.daily });
-  renderPanel('right', data.next, null, null, { showStock: false, daily: data.daily });
+  renderPanel('left', data, data.flow, s, { showStock: true, daily: data.daily, ltsz: s ? s.ltsz : null });
+  renderPanel('right', data.next, null, null, { showStock: false, daily: data.daily, ltsz: ltszOf(s, data.next.close, data.close) });
   positionPopover(tr);
 }
 function renderPanelRightStub() {
@@ -968,6 +975,7 @@ function renderPanel(side, pack, flow, s, opts) {
   const net = side === 'left' && s ? s.net : pack.net;
   const netLine = `<span>主力净额<b class="${cls(net)}">${fmtSignedYi(net)}</b></span>`;
   const amtLine = pack.amount != null ? `<span>成交额<b>${fmtYi(pack.amount)}</b></span>` : '';
+  const ltszLine = opts.ltsz != null ? `<span>流通市值<b>${fmtYi(opts.ltsz)}</b></span>` : '';   // 当日（左）/ 次日（右）流通市值，行业板块无此项
   if (pack.minute) {
     drawChart(cv, { minute: pack.minute, prec: pack.prec, flow });
     const pts = pack.minute.points, last = pts[pts.length - 1];
@@ -978,14 +986,14 @@ function renderPanel(side, pack, flow, s, opts) {
     $(`#pf-${side}`).innerHTML = [
       ['收盘', fmtNum(pack.close)], ['昨收', fmtNum(pack.prec)], ['最高', fmtNum(hi)], ['最低', fmtNum(lo)],
       ...(hasVwap ? [['均价', fmtNum(last[4])]] : []),
-    ].map(([k, v]) => `<span>${k}<b>${v}</b></span>`).join('') + turnover + amtLine + netLine;
+    ].map(([k, v]) => `<span>${k}<b>${v}</b></span>`).join('') + turnover + amtLine + ltszLine + netLine;
   } else {
     drawDaily(cv, { daily: opts.daily, date: pack.date });
     const b = pack.bar || {};
     $(`#lg-${side}`).innerHTML = `<span><i style="background:${css('--up')}"></i>阳线</span><span><i style="background:${css('--down')}"></i>阴线</span><span class="dim">超出腾讯 5 日分时保留范围，显示日 K</span>`;
     $(`#pf-${side}`).innerHTML = [['开', fmtNum(b.open)], ['收', fmtNum(b.close)], ['高', fmtNum(b.high)], ['低', fmtNum(b.low)], ['昨收', fmtNum(pack.prec)],
       ['换手', b.turnover == null ? '—' : b.turnover + '%'], ['成交额', b.amount == null ? '—' : fmtYi(b.amount * 1e4)]]
-      .map(([k, v]) => `<span>${k}<b>${v}</b></span>`).join('') + netLine;
+      .map(([k, v]) => `<span>${k}<b>${v}</b></span>`).join('') + ltszLine + netLine;
   }
 }
 const { drawChart, drawDaily, drawCrosshair, css, pctOf } = window.ChartLib;   // 绘图库见 chart.js（导出报告共用）

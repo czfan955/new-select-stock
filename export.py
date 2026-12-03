@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """导出文件夹：与页面完全一致的离线网页 + 数据。
 
-目录结构（生成在项目目录下：导出_<日期>_<时分>/）
+目录结构（生成在项目目录下，按页面所选日期的月份归档：<YYYYMM>/导出_<日期>_<时分>/，如 202612/导出_20261203_1519/）
   index.html   与线上页面同一份文件，仅多一行 <script src="data.js">；页面检测到 window.__EXPORT_DATA__ 即进入离线模式
   chart.js     绘图库（同份复制）
   data.js      window.__EXPORT_DATA__ = {...}：行业榜、全部行业成分股与指标、当前行业、（最新交易日）分分钟主力净流入
@@ -13,10 +13,33 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import time
 
 RANKS = [("净成占比", "net_in_ratio"), ("净流占比", "net_float_ratio"), ("主力净额", "net")]
+
+# 导出目录结构：导出文件夹名 导出_<YYYYMMDD>_<HHMM>，位于同月份的 <YYYYMM>/ 文件夹内
+FOLDER_RE = re.compile(r"^导出_(\d{8})_\d{4}$")
+MONTH_RE = re.compile(r"^\d{6}$")
+
+
+def month_of(date):
+    """导出日期 → 月份文件夹名：2026-12-03 → 202612（按页面所选日期归档，与文件夹名里的日期一致）。"""
+    return date.replace("-", "")[:6]
+
+
+def export_rel_path(date, hhmm):
+    """导出文件夹相对项目目录的路径：<YYYYMM>/导出_<YYYYMMDD>_<HHMM>。"""
+    return os.path.join(month_of(date), f"导出_{date.replace('-', '')}_{hhmm}")
+
+
+def resolve_folder(project_dir, name):
+    """由导出文件夹名反查实际路径（月份文件夹由名字里的日期推出，不接受任意路径）；名字不合法抛 ValueError。"""
+    m = FOLDER_RE.match(name or "")
+    if not m:
+        raise ValueError("导出文件夹名不合法")
+    return os.path.join(project_dir, m.group(1)[:6], name)
 
 
 # ------------------------------------------------------------------ 格式化
@@ -50,10 +73,10 @@ def write_export_folder(project_dir, date, ind_data, stocks_by_code, current_cod
     items = ind_data["items"]
     tier = ind_data["tier"]
     generated = time.strftime("%Y-%m-%d %H:%M:%S")
-    folder = os.path.join(project_dir, f"导出_{date.replace('-', '')}_{time.strftime('%H%M')}")
+    folder = os.path.join(project_dir, export_rel_path(date, time.strftime("%H%M")))
     if os.path.isdir(folder):
         shutil.rmtree(folder)
-    os.makedirs(folder)
+    os.makedirs(folder)                                  # 月份文件夹 <YYYYMM>/ 不存在时自动创建
     files = []
 
     # 1) 页面与绘图库：同份复制，index.html 注入 data.js 引用
