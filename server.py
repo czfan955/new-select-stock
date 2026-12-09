@@ -11,6 +11,7 @@
 数据：全部来自腾讯财经公开接口（见 tencent.py），纯标准库，无需安装任何第三方包。
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -29,8 +30,15 @@ import tencent as tx  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 REF_BOARD = "pt01801054"          # 小金属：用于探测可用交易日（腾讯资金流历史 tx.HIST_DAYS 个交易日）
 MAIN_PREFIX = ("sh60", "sz00")    # 主板：沪 60xxxx；深 00xxxx / 001 / 002 / 003（原中小板已并入主板）
-API_VERSION = 3                   # 页面启动时比对，防止改了代码但服务端未重启
+API_VERSION = 4                   # 页面启动时比对，防止改了代码但服务端未重启
 VERBOSE = False
+
+# ------------------------------------------------------------------ 定时导出：每个交易日 EXPORT_AT 触发，导出最新交易日全部行业到 <YYYYMM>/
+AUTO_EXPORT = {"enabled": True, "time": "15:01", "date": None, "result": None, "running": False, "last": None}
+#   date    = 已成功导出的日期（同一天不重复；服务重启后仍生效）
+#   last    = 最近一次尝试 {date, ts, ok, folder|error, elapsed}，供页头 / /api/status 展示
+#   result  = 当日成功结果（供页面展示路径与 ZIP 链接）
+_AELOCK = threading.Lock()
 
 # ------------------------------------------------------------------ 进度（供前端轮询）
 PROGRESS = {}
@@ -325,6 +333,134 @@ def build_export_folder(date, current_code, open_folder=True):
     }
 
 
+# ------------------------------------------------------------------ 定时导出（内置调度）
+def _parse_hhmm(s):
+    try:
+        h, m = s.strip().split(":")
+        h, m = int(h), int(m)
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h, m
+    except (ValueError, AttributeError):
+        pass
+    raise ValueError(f"时间格式应为 HH:MM，收到 {s!r}")
+
+
+def auto_export_status():
+    """定时导出状态（给 /api/status 与页头）。"""
+    with _AELOCK:
+        d = dict(AUTO_EXPORT)
+    latest = None
+    try:
+        latest = trading_calendar()[-1]
+    except Exception:  # noqa: BLE001
+        pass
+    today = time.strftime("%Y-%m-%d")
+    h, m = _parse_hhmm(d["time"])
+    now = datetime.datetime.now()
+    nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if nxt <= now:
+        nxt += datetime.timedelta(days=1)
+    done_date = d["date"]
+    if done_date is None and latest and latest in _exported_dates():
+        done_date = latest                    # 重启后内存状态为空，但磁盘上已有最新交易日的导出文件夹
+    return {
+        "enabled": d["enabled"], "time": d["time"], "today": today, "latest": latest,
+        "done_date": done_date,
+        "done_today": done_date == today,
+        "running": d["running"], "last": d["last"],
+        "next": nxt.strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def _exported_dates(keep_months=3):
+    """扫描磁盘上最近 keep_months 个月份文件夹，返回已存在的导出日期集合 {YYYY-MM-DD}（以磁盘为准，服务重启不丢）。"""
+    dates = set()
+    try:
+        months = sorted(d for d in os.listdir(HERE) if exporter.MONTH_RE.match(d) and os.path.isdir(os.path.join(HERE, d)))[-keep_months:]
+        for mo in months:
+            for name in os.listdir(os.path.join(HERE, mo)):
+                m = exporter.FOLDER_RE.match(name)
+                if m and os.path.isdir(os.path.join(HERE, mo, name)):
+                    d = m.group(1)
+                    dates.add(f"{d[:4]}-{d[4:6]}-{d[6:]}")
+    except Exception:  # noqa: BLE001
+        pass
+    return dates
+
+
+def _already_exported(date):
+    return AUTO_EXPORT["date"] == date or date in _exported_dates()
+
+
+def run_auto_export(trigger="schedule"):
+    """执行一次定时导出：最新交易日、全部行业（TOP1 作为当前行业）。同一天已导出则跳过；与手动导出共用 build_export_folder。
+    trigger: schedule（定时）/ startup（启动补偿）/ manual（页面手动触发）。返回结果字典。"""
+    with _AELOCK:
+        if AUTO_EXPORT["running"]:
+            return {"ok": False, "skipped": True, "reason": "正在导出中"}
+        AUTO_EXPORT["running"] = True
+    t0 = time.time()
+    date = None
+    try:
+        date = trading_calendar()[-1]                    # 最新交易日
+        today = time.strftime("%Y-%m-%d")
+        if trigger == "schedule" and date != today:
+            # 定时触发只导出当天：周末 / 节假日 latest 停在上一交易日，不重复导出
+            _auto_export_record(date, False, None, f"非交易日，跳过（最新交易日 {date}）", t0, trigger, skipped=True)
+            return {"ok": False, "skipped": True, "reason": "非交易日"}
+        if _already_exported(date):
+            # 同一天只导一次：含磁盘上已存在的 导出_<date>_*/（手动「导出」或重启前定时导出的）
+            with _AELOCK:
+                AUTO_EXPORT["date"] = date
+            _auto_export_record(date, False, None, f"{date} 已导出，跳过", t0, trigger, skipped=True)
+            return {"ok": False, "skipped": True, "reason": "当日已导出"}
+        cur = build_industries(date)["items"][0]["code"]        # 当前行业 = 主力净额 TOP1（离线页默认选中）
+        res = build_export_folder(date, cur, open_folder=False)   # 后台导出：不弹资源管理器
+        with _AELOCK:
+            AUTO_EXPORT["date"] = date
+        _auto_export_record(date, True, res.get("folder"), None, t0, trigger)
+        print(f"  [定时导出] {date} 完成 → {res.get('folder')}（{res.get('elapsed')}s，{res.get('industries')} 个行业，{res.get('stocks')} 条）", flush=True)
+        return {"ok": True, **res}
+    except Exception as exc:  # noqa: BLE001
+        _auto_export_record(date, False, None, str(exc), t0, trigger)
+        print(f"  [定时导出] {date or '?'} 失败：{exc}", flush=True)
+        return {"ok": False, "error": str(exc)}
+    finally:
+        with _AELOCK:
+            AUTO_EXPORT["running"] = False
+
+
+def _auto_export_record(date, ok, folder, error, t0, trigger, skipped=False):
+    with _AELOCK:
+        if skipped and AUTO_EXPORT["last"] and AUTO_EXPORT["last"]["ok"] and AUTO_EXPORT["last"]["date"] == date:
+            return                      # 同日已成功导出后的「跳过」不覆盖成功记录（页头仍显示成功路径）
+        AUTO_EXPORT["last"] = {"date": date, "ok": ok, "folder": folder, "error": error, "skipped": skipped,
+                                "trigger": trigger, "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "elapsed": round(time.time() - t0, 1)}
+
+
+def auto_export_loop():
+    """调度线程：到点且当天（交易日）未导出 → 触发；服务在触发时间之后才启动则启动即补导。"""
+    if not AUTO_EXPORT["enabled"]:
+        return
+    h, m = _parse_hhmm(AUTO_EXPORT["time"])
+    now = datetime.datetime.now()
+    if (now.hour, now.minute) >= (h, m):
+        run_auto_export("startup")          # 启动补偿：收盘快照不随时间变化，晚导也完整（当天磁盘上已有导出则内部跳过）
+    while True:
+        now = datetime.datetime.now()
+        h, m = _parse_hhmm(AUTO_EXPORT["time"])
+        target = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if now >= target:
+            target += datetime.timedelta(days=1)
+        wait = (target - now).total_seconds()
+        if wait > 0:
+            time.sleep(min(wait, 30))       # 分段睡眠：Ctrl+C / 休眠唤醒后能及时重新对时
+            continue
+        run_auto_export("schedule")
+        time.sleep(31)                       # 跨过触发分钟，避免同一分钟内重复检查
+
+
 def prune_exports(keep=10):
     """每个月份文件夹（<YYYYMM>/）内只保留最近 keep 个导出文件夹，空月份文件夹一并删除，避免服务器上越积越多。
     项目根目录下早期未归档的 导出_* 文件夹不在此列（不动）。"""
@@ -504,7 +640,12 @@ class Handler(BaseHTTPRequestHandler):
                 tx.CACHE.clear()
                 return self._json({"ok": True, "cache": tx.CACHE.size()})
             if u.path == "/api/status":
-                return self._json({"ok": True, "api": API_VERSION, "cache": tx.CACHE.size(), "time": time.strftime("%H:%M:%S")})
+                return self._json({"ok": True, "api": API_VERSION, "cache": tx.CACHE.size(), "time": time.strftime("%H:%M:%S"),
+                                   "auto_export": auto_export_status()})
+            if u.path == "/api/auto-export":   # 手动触发一次定时导出（等价于定时到点）
+                if not AUTO_EXPORT["enabled"]:
+                    return self._json({"ok": False, "error": "定时导出已禁用（--no-auto-export）"}, 400)
+                return self._json(run_auto_export("manual"))
             self._json({"error": "not found"}, 404)
         except ValueError as exc:
             self._json({"error": str(exc)}, 400)
@@ -551,8 +692,13 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="监听地址；部署到云服务器供远程访问用 0.0.0.0")
     ap.add_argument("--no-open", action="store_true", help="不自动打开浏览器（无桌面的服务器自动跳过）")
     ap.add_argument("--verbose", action="store_true", help="打印请求日志")
+    ap.add_argument("--export-time", default=AUTO_EXPORT["time"], help=f"定时导出触发时间 HH:MM，仅交易日生效（默认 {AUTO_EXPORT['time']}）")
+    ap.add_argument("--no-auto-export", action="store_true", help="关闭定时导出")
     args = ap.parse_args()
     VERBOSE = args.verbose
+    AUTO_EXPORT["time"] = args.export_time
+    _parse_hhmm(AUTO_EXPORT["time"])                     # 启动时校验格式，非法直接报错退出
+    AUTO_EXPORT["enabled"] = not args.no_auto_export
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -571,9 +717,19 @@ def main():
             print(f"  局域网/公网访问：http://{ip}:{port}/   （需在云安全组 / 防火墙放行 TCP {port}）")
         print("  注意：服务无登录验证，请用安全组限制来源 IP 或通过 SSH 隧道访问")
     print("  数据：腾讯财经公开接口（主力 = 超大单 + 大单）")
+    if AUTO_EXPORT["enabled"]:
+        st = auto_export_status()
+        hh, mm = _parse_hhmm(AUTO_EXPORT["time"])
+        now = datetime.datetime.now()
+        pending = (now.hour, now.minute) >= (hh, mm) and not st["done_today"]   # 已过触发时间且今天还没导出 → 调度线程启动即补导
+        done = "今日已导出" if st["done_today"] else ("启动后立即补导今日数据" if pending else f"下次 {st['next']}")
+        print(f"  定时导出：每交易日 {AUTO_EXPORT['time']} → <YYYYMM>/导出_<日期>_<时分>/（{done}）")
+    else:
+        print("  定时导出：已关闭（--no-auto-export）")
     print("  关闭服务：Ctrl+C")
     print("=" * 56, flush=True)
     threading.Thread(target=warm_up, daemon=True).start()
+    threading.Thread(target=auto_export_loop, daemon=True, name="auto-export").start()
     headless = sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     if not args.no_open and not headless:
         def _open():

@@ -36,6 +36,19 @@ a{color:var(--accent)}
 select{appearance:none;-webkit-appearance:none;background:var(--panel) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M1 1l4 4 4-4' fill='none' stroke='%235B6472' stroke-width='1.5'/></svg>") no-repeat right 9px center;border:1px solid var(--line-2);border-radius:var(--r);padding:5px 26px 5px 9px;font-family:var(--mono);font-size:12.5px;color:var(--ink);min-width:132px}
 select:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}
 .asof{font-size:12px;color:var(--ink-3);white-space:nowrap}
+/* 定时导出状态胶囊：默认灰；今日已完成绿；进行中蓝并闪烁；失败红；点击手动触发 */
+.autoex{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ink-2);background:var(--panel);border:1px solid var(--line-2);border-radius:999px;padding:3px 9px;white-space:nowrap;cursor:pointer;transition:background .15s,border-color .15s}
+.autoex:hover{background:var(--hover);border-color:var(--ink-3)}
+.autoex:disabled{cursor:default;opacity:.7}
+.autoex i{width:6px;height:6px;border-radius:50%;background:var(--ink-3);flex:none}
+.autoex.done{color:var(--down);border-color:#B9DFCC;background:var(--down-soft)}
+.autoex.done i{background:var(--down)}
+.autoex.running{color:var(--accent);border-color:#C9D5E6;background:#E7ECF3}
+.autoex.running i{background:var(--accent);animation:blink 1s ease-in-out infinite}
+.autoex.fail{color:#8E2419;border-color:#F0C9C5;background:var(--up-soft)}
+.autoex.fail i{background:var(--up)}
+.autoex[hidden]{display:none}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.25}}
 .ghost{background:transparent;border:1px solid var(--line-2);border-radius:var(--r);padding:5px 10px;color:var(--ink-2);font-size:12.5px;transition:background .15s,border-color .15s,color .15s}
 .ghost:hover{background:var(--panel);color:var(--ink);border-color:var(--ink-3)}
 .link{background:none;border:0;color:var(--accent);padding:2px 0;font-size:12.5px;border-bottom:1px dashed var(--accent-line)}
@@ -214,6 +227,7 @@ td.metric,th.metric{background:#F6EBD3}
     <div class="spacer"></div>
     <label class="field">日期 <select id="date" aria-label="选择交易日"></select></label>
     <span class="asof" id="asof"></span>
+    <button class="autoex" id="autoex" hidden title="定时导出：每个交易日 15:01 自动导出最新交易日全部行业到 <YYYYMM>/ 文件夹；点击立即执行一次"></button>
     <button class="ghost" id="export" title="在项目目录按所选日期的月份归档：<YYYYMM>/导出_<日期>_<时分>/（如 202612/导出_20261203_1519），内含与页面同份的离线网页（可切换行业）+ CSV/JSON">导出</button>
     <button class="ghost" id="refresh" title="清除本地缓存并重新向腾讯拉取">重新拉取</button>
   </div>
@@ -459,15 +473,56 @@ function init() {
   $('#date').addEventListener('change', e => { state.date = e.target.value; loadIndustries(); });   // 保留已选行业
   hoverBindings();
   checkServerVersion();
+  $('#autoex').onclick = triggerAutoExport;
+  setInterval(loadAutoExport, 60000);   // 定时导出状态每 60s 刷新（到点后能看到「今日已完成」）
   const setTopbarH = () => document.documentElement.style.setProperty('--topbar-h', $('.topbar').offsetHeight + 'px');
   window.addEventListener('resize', setTopbarH); setTopbarH();
   loadCalendar(false);
 }
 
-const API_VERSION = 3;
+const API_VERSION = 4;
+// ---------- 定时导出状态胶囊（页头） ----------
+// 状态来自 /api/status 的 auto_export：今日已完成 / 等待中（显示下次触发时间）/ 进行中 / 今日失败；点击立即执行一次
+const triggerName = t => ({ schedule: '定时触发', startup: '启动补导', manual: '手动触发' }[t] || t);
+function renderAutoExport(ae) {
+  const b = $('#autoex');
+  if (EXPORT || !ae || !ae.enabled) { b.hidden = true; return; }
+  b.hidden = false;
+  b.className = 'autoex';
+  let txt;
+  if (ae.running) { b.classList.add('running'); txt = '导出中…'; }
+  else if (ae.done_today) { b.classList.add('done'); txt = '今日已完成'; }
+  else if (ae.last && !ae.last.ok && ae.last.date === ae.today && !/非交易日|已导出/.test(ae.last.error || '')) { b.classList.add('fail'); txt = '今日失败'; }
+  else txt = `等待中 · 下次 ${ae.next.slice(5)}`;
+  b.innerHTML = `<i></i>定时导出 ${ae.time} · ${esc(txt)}`;
+  const lines = [`每个交易日 ${ae.time} 自动导出最新交易日全部行业到 <YYYYMM>/导出_<日期>_<时分>/`];
+  if (ae.done_date) lines.push(`已导出：${ae.done_date}`);
+  if (ae.last) lines.push(ae.last.ok
+    ? `最近一次：${ae.last.ts} ${triggerName(ae.last.trigger)} 成功${ae.last.folder ? ' → ' + ae.last.folder : ''}（${ae.last.elapsed}s）`
+    : `最近一次：${ae.last.ts} ${triggerName(ae.last.trigger)} ${ae.last.skipped ? '跳过' : '失败'} — ${ae.last.error}`);
+  lines.push('点击立即执行一次');
+  b.title = lines.join('\n');
+}
+async function loadAutoExport() {
+  try { const j = await api('/api/status'); renderAutoExport(j.auto_export); } catch (_) { /* 连不上服务端时由后续加载报错 */ }
+}
+async function triggerAutoExport() {
+  const b = $('#autoex');
+  if (b.disabled) return;
+  b.disabled = true;
+  toast('正在导出：最新交易日全部行业…');
+  try {
+    const j = await api('/api/auto-export');
+    if (j.ok) { toast(`已导出 ${j.industries} 个行业 · ${j.stocks} 只股票 · ${j.elapsed}s`); showInfo(`<b>定时导出完成</b><span class="n">${esc(j.folder)}</span><span>${j.industries} / ${j.industries_total} 个行业，${j.stocks} 条成分股记录，用时 ${j.elapsed}s。双击文件夹里的 index.html 即可离线使用。</span>`); }
+    else if (j.skipped) toast('已跳过：' + (j.reason || ''));
+    else showError('定时导出失败：' + (j.error || '未知错误'));
+  } catch (e) { showError('定时导出失败：' + e.message); }
+  finally { b.disabled = false; await loadAutoExport(); }
+}
 async function checkServerVersion() {
   try {
     const j = await api('/api/status');
+    renderAutoExport(j.auto_export);
     if (Number(j.api) === API_VERSION) return;
     showStaleServer(j.api ? `服务端接口版本 ${j.api}` : '服务端没有接口版本号');
   } catch (_) { /* 连不上服务端时由后续加载报错 */ }
