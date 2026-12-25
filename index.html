@@ -53,6 +53,10 @@ select:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var
 .ghost:hover{background:var(--panel);color:var(--ink);border-color:var(--ink-3)}
 .link{background:none;border:0;color:var(--accent);padding:2px 0;font-size:12.5px;border-bottom:1px dashed var(--accent-line)}
 .link:hover{color:var(--ink)}
+.pickall{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line-2);background:var(--panel);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;color:var(--ink-2);white-space:nowrap;transition:background .15s,border-color .15s,color .15s}
+.pickall:hover{background:var(--hover);color:var(--ink);border-color:var(--ink-3)}
+.pickall.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.pickall.on:hover{background:var(--accent-line);color:var(--accent-ink)}
 
 .errorbar{max-width:1440px;margin:12px auto 0;padding:9px 12px;background:var(--up-soft);border:1px solid #F0C9C5;border-radius:var(--r);color:#8E2419;display:flex;gap:12px;align-items:center;font-size:12.5px}
 .errorbar b{font-weight:700}
@@ -238,6 +242,7 @@ td.metric,th.metric{background:#F6EBD3}
   <section class="section" id="sec-ind">
     <div class="sec-head">
       <h2 id="ind-title">行业主力净额 <span class="muted" id="ind-title-sub">TOP5</span></h2>
+      <button class="pickall" id="pickall" aria-pressed="false" title="不限定行业，对全市场股票计算净成占比 / 净流占比 / 主力净额">所有行业 · 全市场</button>
       <span class="cap" id="ind-cap">行业板块主力净额</span>
       <div class="spacer"></div>
       <div class="indf" id="ind-filter" hidden>
@@ -322,6 +327,7 @@ const cls = v => v == null || isNaN(v) || v === 0 ? 'flat' : v > 0 ? 'up' : 'dow
 const sp = (clsName, text) => `<span class="n ${clsName}">${text}</span>`;
 
 // ---------- 状态 ----------
+const ALL_CODE = 'all';
 const state = {
   dates: [], latest: '', date: '', today: '',
   industries: [], indMeta: null, showAllInd: false,
@@ -353,6 +359,13 @@ function symbolInfo(sym) {
   }
   return symIndex[sym] || {};
 }
+function offlineAllStocks() {
+  const seen = new Map();
+  Object.values(EXPORT.stocks).forEach(sd => sd.stocks.forEach(s => { if (!seen.has(s.symbol)) seen.set(s.symbol, s); }));
+  const stocks = Array.from(seen.values());
+  return { date: EXPORT.date, latest: EXPORT.latest, tier: EXPORT.tier,
+    industry: { code: ALL_CODE, name: '所有行业', pct_today: null }, count: stocks.length, errors: 0, stocks };
+}
 async function offlineApi(path) {
   const u = new URL(path, 'http://offline.local');
   const date = u.searchParams.get('date') || EXPORT.date;
@@ -364,6 +377,7 @@ async function offlineApi(path) {
   }
   let m = u.pathname.match(/^\/api\/industry\/([A-Za-z0-9_]+)\/stocks$/);
   if (m) {
+    if (m[1] === ALL_CODE) return offlineAllStocks();
     const sd = EXPORT.stocks[m[1]];
     if (!sd) throw new Error('该行业未包含在导出数据中' + (EXPORT.industries.items.length > Object.keys(EXPORT.stocks).length ? '（历史日期仅导出净额前 30 的行业）' : ''));
     return sd;
@@ -455,6 +469,7 @@ function init() {
   $('#export').onclick = exportFolder;
   if (EXPORT) { $('#refresh').hidden = true; $('#export').hidden = true; }   // 离线导出页面：无服务端
   $('#toggle-all').onclick = () => { state.showAllInd = !state.showAllInd; renderIndustries(); };
+  $('#pickall').onclick = () => selectIndustry(ALL_CODE);
   // 行业筛选：关键字 / 净额≥亿 / 涨幅≥%（同时作用于 TOP5 卡片与完整榜单）
   const g = state.indFilter;
   const bindInd = () => {
@@ -480,7 +495,7 @@ function init() {
   loadCalendar(false);
 }
 
-const API_VERSION = 4;
+const API_VERSION = 5;
 // ---------- 定时导出状态胶囊（页头） ----------
 // 状态来自 /api/status 的 auto_export：今日已完成 / 等待中（显示下次触发时间）/ 进行中 / 今日失败；点击立即执行一次
 const triggerName = t => ({ schedule: '定时触发', startup: '启动补导', manual: '手动触发' }[t] || t);
@@ -571,7 +586,7 @@ async function loadIndustries(opts) {
   setStale(false, 'ind');
   state.industries = data.items; state.indMeta = data;
   // 保留用户已选行业（换日期后仍选中同一行业，排名掉出 TOP5 也会以卡片形式保留）；首次无选择时默认 TOP1
-  if (state.industry && !data.items.some(i => i.code === state.industry)) state.industry = null;
+  if (state.industry !== ALL_CODE && state.industry && !data.items.some(i => i.code === state.industry)) state.industry = null;
   if (!state.industry && data.items.length) state.industry = (EXPORT && EXPORT.stocks[EXPORT.current] ? EXPORT.current : data.items[0].code);   // 离线页默认选中导出时所选行业
   renderIndustries(true);
   setAsof();
@@ -589,7 +604,7 @@ async function exportFolder() {
   toast('正在导出：行业榜 / 全部行业成分股 / 三排行 / 离线网页…');
   progressUI.start('kind=export&date=' + state.date, $('#ind-progress'));
   try {
-    const j = await api('/api/export-folder?date=' + state.date + '&industry=' + state.industry);
+    const j = await api('/api/export-folder?date=' + state.date + '&industry=' + (state.industry === ALL_CODE ? '' : state.industry));
     toast(`已导出 ${j.industries} 个行业 · ${j.stocks} 只股票 · ${j.elapsed}s`);
     showInfo(`<b>已导出到文件夹</b><span class="n">${esc(j.folder)}</span><span>${j.industries === j.industries_total ? '全部 ' : ''}${j.industries} / ${j.industries_total} 个行业，${j.stocks} 条成分股记录，用时 ${j.elapsed}s。双击文件夹里的 index.html 即可离线使用；远程部署时 </span><a href="${esc(j.zip_url)}" download>下载 ZIP</a><span>（解压后同样双击 index.html）。</span>`);
   } catch (e) {
@@ -636,9 +651,11 @@ function filteredIndustries() {
 
 function renderIndustries(stagger) {
   const items = state.industries, meta = state.indMeta;
+  const allOn = state.industry === ALL_CODE;
+  const pa = $('#pickall'); if (pa) { pa.classList.toggle('on', allOn); pa.setAttribute('aria-pressed', allOn); }
   const view = filteredIndustries();                       // 行业筛选后的榜单（TOP5 卡片取其前 5）
   const top = view.slice(0, 5);
-  const selIdx = view.findIndex(i => i.code === state.industry);
+  const selIdx = allOn ? -1 : view.findIndex(i => i.code === state.industry);
   const shown = top.slice();
   if (selIdx >= 5) shown.push(view[selIdx]);            // 选中行业掉出 TOP5 时追加一张卡，保证有入口
   const rankOf = it => items.indexOf(it) + 1;           // 名次始终按全榜单
@@ -690,6 +707,10 @@ function renderIndustries(stagger) {
   tb.onkeydown = e => { const tr = e.target.closest('tr[data-code]'); if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selectIndustry(tr.dataset.code); } };
 }
 
+function indName(code) {
+  return code === ALL_CODE ? '所有行业' : ((state.industries.find(i => i.code === code) || {}).name || '');
+}
+
 function selectIndustry(code) {
   if (state.industry === code && state.stocks) return;
   state.industry = code;
@@ -715,7 +736,7 @@ async function loadStocks() {
   const prevCode = state.stocksIndustry; // 当前已显示数据所属行业，失败时回退
   if (hadData) { setStale(true, 'stk'); $('#filters').hidden = false; }
   else { state.stocks = null; state.stocksIndustry = null; $('#filters').hidden = true; skeletonRanks(); renderStocksTitle(); }
-  $('#stk-title').innerHTML = `${esc((state.industries.find(i => i.code === code) || {}).name || '')} <span class="muted">成分股三排行</span>`;
+  $('#stk-title').innerHTML = `${esc(indName(code) || '')} <span class="muted">${code === ALL_CODE ? '全市场三排行' : '成分股三排行'}</span>`;
   progressUI.start(`kind=stocks&code=${code}&date=${date}`, $('#stk-progress'));
   let data;
   try { data = await api(`/api/industry/${code}/stocks?date=${date}`); }
@@ -753,13 +774,14 @@ let filterTimer = null;
 function scheduleFilter() { clearTimeout(filterTimer); filterTimer = setTimeout(renderStocks, 120); }
 
 function renderStocksTitle() {
-  const ind = state.industries.find(i => i.code === state.industry);
-  const name = ind ? ind.name : '选择一个行业';
-  $('#stk-title').innerHTML = ind ? `${esc(name)} <span class="muted">成分股三排行</span>` : name;
+  const isAll = state.industry === ALL_CODE;
+  const ind = isAll ? null : state.industries.find(i => i.code === state.industry);
+  const name = isAll ? '所有行业' : ind ? ind.name : '选择一个行业';
+  $('#stk-title').innerHTML = (isAll || ind) ? `${esc(name)} <span class="muted">${isAll ? '全市场三排行' : '成分股三排行'}</span>` : name;
   const chips = $('#stk-chips'); chips.innerHTML = '';
   if (!state.stocks) { $('#stk-cap').textContent = ''; return; }
   const total = state.stocks.count, main = state.stocks.stocks.filter(s => s.main && !s.st).length;
-  chips.appendChild(el('span', 'chip', `成分 <b>${total}</b>`));
+  chips.appendChild(el('span', 'chip', `${isAll ? '全市场个股' : '成分'} <b>${total}</b>`));
   chips.appendChild(el('span', 'chip', `主板非ST <b>${main}</b>`));
   if (state.stocks.errors) chips.appendChild(el('span', 'chip', `取数失败 <b>${state.stocks.errors}</b>`));
   if (ind && ind.pct != null) chips.appendChild(el('span', 'chip', `行业当日 ${sp(cls(ind.pct), fmtPct(ind.pct))}`));

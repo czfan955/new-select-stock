@@ -30,7 +30,8 @@ import tencent as tx  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 REF_BOARD = "pt01801054"          # 小金属：用于探测可用交易日（腾讯资金流历史 tx.HIST_DAYS 个交易日）
 MAIN_PREFIX = ("sh60", "sz00")    # 主板：沪 60xxxx；深 00xxxx / 001 / 002 / 003（原中小板已并入主板）
-API_VERSION = 4                   # 页面启动时比对，防止改了代码但服务端未重启
+ALL_CODE = "all"                  # 虚拟行业：不限定行业（全市场股票）
+API_VERSION = 5                   # 页面启动时比对，防止改了代码但服务端未重启
 VERBOSE = False
 
 # ------------------------------------------------------------------ 定时导出：每个交易日 EXPORT_AT 触发，导出最新交易日全部行业到 <YYYYMM>/
@@ -252,15 +253,21 @@ def stocks_for_board(board_code, board_name, date, rows, latest, on_progress=Non
 def build_stocks(board_code, date):
     cal = check_date(date)
     latest = cal[-1]
-    boards = {b["code"]: b for b in tx.fetch_board_list(ttl=120)}
-    board = boards.get(board_code)
-    if board is None:
-        raise ValueError(f"未知行业代码 {board_code}")
+    is_all = board_code == ALL_CODE
+    if is_all:
+        board = {"code": ALL_CODE, "name": "所有行业"}
+        # 全市场股票池：最新交易日直接取全市场快照；历史日期用快照里的代码/名称/市值，再逐股回查资金流与日 K
+        rows = [r for r in tx.fetch_all_stocks(ttl=60).values() if r.get("symbol")]
+    else:
+        boards = {b["code"]: b for b in tx.fetch_board_list(ttl=120)}
+        board = boards.get(board_code)
+        if board is None:
+            raise ValueError(f"未知行业代码 {board_code}")
+        rows = tx.fetch_board_stocks(board_code, ttl=120)
     pkey = ("stocks", board_code, date)
-    rows = tx.fetch_board_stocks(board_code, ttl=120)
 
     def on_progress(d, t):
-        progress_set(pkey, d, t, "成分股资金流 + 日K")
+        progress_set(pkey, d, t, "全市场资金流 + 日K" if is_all else "成分股资金流 + 日K")
 
     progress_set(pkey, 0, 0, "全市场快照")
     try:
@@ -292,6 +299,8 @@ def build_export_folder(date, current_code, open_folder=True):
     items = ind_data["items"]
     if not items:
         raise ValueError("没有行业数据可导出")
+    if not current_code or current_code == ALL_CODE:
+        current_code = items[0]["code"]          # 全市场模式导出时，离线页默认选中主力净额 TOP1 行业
     keep = {i["code"] for i in items} if date == latest else ({i["code"] for i in items[:30]} | {current_code})
     pkey = ("export", date)
     stocks_by_code = {}
