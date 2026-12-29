@@ -13,6 +13,7 @@
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -25,12 +26,14 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import export as exporter  # noqa: E402
+import redis_store  # noqa: E402
 import tencent as tx  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+redis_store.load_dotenv(os.path.join(HERE, ".env"))
 REF_BOARD = "pt01801054"          # 小金属：用于探测可用交易日（腾讯资金流历史 tx.HIST_DAYS 个交易日）
 MAIN_PREFIX = ("sh60", "sz00")    # 主板：沪 60xxxx；深 00xxxx / 001 / 002 / 003（原中小板已并入主板）
-API_VERSION = 4                   # 页面启动时比对，防止改了代码但服务端未重启
+API_VERSION = 6                   # 页面启动时比对，防止改了代码但服务端未重启
 VERBOSE = False
 
 # ------------------------------------------------------------------ 定时导出：每个交易日 EXPORT_AT 触发，导出最新交易日全部行业到 <YYYYMM>/
@@ -72,6 +75,46 @@ def is_main_board(symbol, stock_type=""):
 def is_st(name):
     n = (name or "").upper().replace(" ", "")
     return "ST" in n or "退" in n
+
+
+# ------------------------------------------------------------------ 筛选条件持久化（Redis）
+FILTER_NUM_FIELDS = ("pctMin", "pctMax", "lb", "amt", "ltszMin", "ltszMax")
+
+
+def clean_filter(raw):
+    """校验并规范化前端提交的股票筛选条件。amt / ltsz* 单位均为元。"""
+    if not isinstance(raw, dict):
+        raise ValueError("filter 必须是对象")
+    out = {}
+    for k in FILTER_NUM_FIELDS:
+        v = raw.get(k)
+        if v is None or v == "":
+            out[k] = None
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"筛选字段 {k} 必须是数字或 null")
+        v = float(v)
+        if not math.isfinite(v):
+            raise ValueError(f"筛选字段 {k} 不是有效数字")
+        out[k] = v
+    out["netPos"] = bool(raw.get("netPos", False))
+    return out
+
+
+def saved_filter_get():
+    data = redis_store.get_json()
+    if not data:
+        return {"ok": True, "filter": None, "savedAt": None}
+    if isinstance(data, dict) and "filter" in data:
+        flt, saved_at = data.get("filter"), data.get("savedAt")
+    else:
+        flt, saved_at = data, None
+    if flt is not None:
+        try:
+            flt = clean_filter(flt)
+        except ValueError:
+            flt = None
+    return {"ok": True, "filter": flt, "savedAt": saved_at}
 
 
 # ------------------------------------------------------------------ 日历
@@ -636,6 +679,8 @@ class Handler(BaseHTTPRequestHandler):
                 date = date or ""
                 key = ("industries", date) if kind == "industries" else ("stocks", code, date) if kind == "stocks" else ("export", date)
                 return self._json({"progress": progress_get(key)})
+            if u.path == "/api/filter":
+                return self._json(saved_filter_get())
             if u.path == "/api/refresh":
                 tx.CACHE.clear()
                 return self._json({"ok": True, "cache": tx.CACHE.size()})
@@ -651,6 +696,41 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(exc)}, 400)
         except Exception as exc:  # noqa: BLE001
             self._json({"error": f"取数失败：{exc}"}, 502)
+
+    def do_POST(self):  # noqa: N802
+        u = urlparse(self.path)
+        if u.path != "/api/filter":
+            return self._json({"error": "not found"}, 404)
+        try:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                raise ValueError("请求体为空或过大")
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("请求体不是合法 JSON") from exc
+            raw = payload.get("filter") if isinstance(payload, dict) and "filter" in payload else payload
+            flt = clean_filter(raw)
+            saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+            redis_store.set_json({"filter": flt, "savedAt": saved_at})
+            return self._json({"ok": True, "filter": flt, "savedAt": saved_at})
+        except ValueError as exc:
+            self._json({"error": str(exc)}, 400)
+        except Exception as exc:  # noqa: BLE001
+            self._json({"error": f"保存筛选失败：{exc}"}, 502)
+
+    def do_DELETE(self):  # noqa: N802
+        u = urlparse(self.path)
+        if u.path != "/api/filter":
+            return self._json({"error": "not found"}, 404)
+        try:
+            deleted = redis_store.delete()
+            return self._json({"ok": True, "deleted": deleted})
+        except Exception as exc:  # noqa: BLE001
+            self._json({"error": f"清除保存的筛选失败：{exc}"}, 502)
 
 
 def warm_up():

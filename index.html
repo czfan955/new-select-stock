@@ -154,7 +154,8 @@ td.metric,th.metric{background:#F6EBD3}
 .filters input[type=number]{width:58px;padding:4px 6px;border:1px solid var(--line-2);border-radius:4px;font-family:var(--mono);font-size:12.5px;background:#fff;color:var(--ink)}
 .filters input[type=number]:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}
 .filters input[type=checkbox]{width:14px;height:14px;accent-color:var(--accent);margin:0}
-.filters .rst{margin-left:auto}
+.filters-act{display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}
+.filters .saved{font-size:12px;color:var(--down);white-space:nowrap}
 .filters .count{font-size:12px;color:var(--ink-2)}
 .filters .count b{font-family:var(--mono);color:var(--ink)}
 .tiny{font-size:11.5px;color:var(--ink-3)}
@@ -214,7 +215,7 @@ td.metric,th.metric{background:#F6EBD3}
   .filters input[type=number]{width:64px}
   .pop{left:8px !important;right:8px;top:auto !important;bottom:8px;width:auto;max-height:calc(100vh - 16px);overflow:auto}
   .pop::before{content:"";display:block;width:36px;height:4px;border-radius:2px;background:var(--line-2);margin:-4px auto 6px}
-  .filters .rst{margin-left:0}
+  .filters-act{margin-left:0}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none !important;transition:none !important}}
 </style>
@@ -267,7 +268,12 @@ td.metric,th.metric{background:#F6EBD3}
       <span class="f" title="流通市值区间（亿），留空表示不限">流通市值 <input type="number" id="f-ltsz-min" placeholder="最小" step="1">～ <input type="number" id="f-ltsz-max" placeholder="最大" step="1">亿</span>
       <label class="f"><input type="checkbox" id="f-netpos"> 主力净额为正</label>
       <span class="count" id="f-count"></span>
-      <button class="ghost rst" id="f-reset">重置筛选</button>
+      <span class="filters-act">
+        <span class="saved" id="f-saved" hidden></span>
+        <button class="ghost" id="f-save" title="将当前筛选条件保存到 Redis，下次打开页面会自动应用">保存筛选</button>
+        <button class="link" id="f-clear-saved" hidden title="删除 Redis 中已保存的筛选条件">清除保存</button>
+        <button class="ghost rst" id="f-reset">重置筛选</button>
+      </span>
     </div>
     <div class="progress" id="stk-progress" hidden><span id="stk-progress-label"></span><div class="bar"><i></i></div><span class="n" id="stk-progress-num"></span></div>
     <div class="ranks" id="ranks"></div>
@@ -328,6 +334,7 @@ const state = {
   indFilter: { q: '', net: null, pct: null },          // 行业筛选：关键字 / 净额≥亿 / 涨幅≥%
   industry: null, stocks: null, // stocks = /api/industry 返回
   filters: { pctMin: null, pctMax: null, lb: null, amt: null, ltszMin: null, ltszMax: null, netPos: false },
+  savedAt: null, // Redis 中已保存筛选的时间
   sort: { key: 'net', dir: -1 },
   token: 0, // 请求序号，丢弃过期响应
 };
@@ -335,13 +342,99 @@ const minuteCache = new Map(); // symbol+date -> data
 const minutePending = new Map();
 const EXPORT = window.__EXPORT_DATA__ || null;   // 导出文件夹里的离线数据（data.js）
 
-const api = async (path) => {
+const api = async (path, opts = {}) => {
   if (EXPORT) return offlineApi(path);
-  const r = await fetch(path, { cache: 'no-store' });
+  const r = await fetch(path, { cache: 'no-store', ...opts });
   const j = await r.json().catch(() => ({ error: '响应不是 JSON' }));
   if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
   return j;
 };
+
+// ---------- 筛选条件持久化（Redis） ----------
+const emptyFilter = () => ({ pctMin: null, pctMax: null, lb: null, amt: null, ltszMin: null, ltszMax: null, netPos: false });
+function normFilter(raw) {
+  const f = emptyFilter();
+  if (!raw || typeof raw !== 'object') return f;
+  ['pctMin', 'pctMax', 'lb', 'amt', 'ltszMin', 'ltszMax'].forEach(k => {
+    const v = raw[k];
+    f[k] = typeof v === 'number' && isFinite(v) ? v : null;
+  });
+  f.netPos = !!raw.netPos;
+  return f;
+}
+function currentFilter() {
+  const f = state.filters;
+  return { pctMin: f.pctMin, pctMax: f.pctMax, lb: f.lb, amt: f.amt, ltszMin: f.ltszMin, ltszMax: f.ltszMax, netPos: !!f.netPos };
+}
+function applyFilterToForm(raw) {
+  const f = normFilter(raw);
+  Object.assign(state.filters, f);
+  const setVal = (sel, v, scale = 1) => { $(sel).value = v == null ? '' : Number((v / scale).toFixed(6)); };
+  setVal('#f-pct-min', f.pctMin); setVal('#f-pct-max', f.pctMax); setVal('#f-lb', f.lb);
+  setVal('#f-amt', f.amt, 1e8); setVal('#f-ltsz-min', f.ltszMin, 1e8); setVal('#f-ltsz-max', f.ltszMax, 1e8);
+  $('#f-netpos').checked = !!f.netPos;
+}
+function renderSavedState(text) {
+  const has = !!state.savedAt;
+  const tip = $('#f-saved'), clr = $('#f-clear-saved');
+  if (clr) clr.hidden = !has;
+  if (!tip) return;
+  if (!text && !has) { tip.hidden = true; tip.textContent = ''; return; }
+  tip.textContent = text || '已应用保存的筛选';
+  tip.hidden = false;
+}
+function markFilterDirty() {
+  if (state.savedAt) renderSavedState('筛选已修改，未保存');
+}
+async function loadSavedFilter() {
+  if (EXPORT) return;
+  try {
+    const j = await api('/api/filter');
+    if (j && j.filter) {
+      applyFilterToForm(j.filter);
+      state.savedAt = j.savedAt || '已保存';
+      renderSavedState('已应用保存的筛选');
+    }
+  } catch (e) {
+    toast('读取保存的筛选失败：' + e.message);
+  }
+}
+async function saveFilter() {
+  if (EXPORT) return;
+  const btn = $('#f-save');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true; btn.textContent = '保存中…';
+  try {
+    const j = await api('/api/filter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filter: currentFilter() }),
+    });
+    state.savedAt = j.savedAt || '已保存';
+    renderSavedState('已保存，刷新后自动应用');
+    toast('筛选已保存到 Redis');
+  } catch (e) {
+    showError('保存筛选失败：' + e.message, saveFilter);
+  } finally {
+    btn.disabled = false; btn.textContent = '保存筛选';
+  }
+}
+async function clearSavedFilter() {
+  if (EXPORT) return;
+  const btn = $('#f-clear-saved');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    await api('/api/filter', { method: 'DELETE' });
+    state.savedAt = null;
+    renderSavedState();
+    toast('已清除保存的筛选');
+  } catch (e) {
+    showError('清除保存的筛选失败：' + e.message, clearSavedFilter);
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 // ---------- 离线模式：行业 / 成分股读 data.js，分时与日 K 由浏览器直连腾讯（这些接口允许跨域） ----------
 let symIndex = null;   // symbol -> {name, net}，从导出的成分股里建索引
@@ -450,10 +543,12 @@ const progressUI = {
 };
 
 // ---------- 日历 / 页头 ----------
-function init() {
+async function init() {
   $('#refresh').onclick = async () => { try { await api('/api/refresh'); } catch (_) {} minuteCache.clear(); state.stocks = null; state.stocksIndustry = null; await loadCalendar(true, { refreshed: true }); };
   $('#export').onclick = exportFolder;
-  if (EXPORT) { $('#refresh').hidden = true; $('#export').hidden = true; }   // 离线导出页面：无服务端
+  if (EXPORT) {
+    $('#refresh').hidden = true; $('#export').hidden = true; $('#f-save').hidden = true; $('#f-clear-saved').hidden = true;
+  }   // 离线导出页面：无服务端
   $('#toggle-all').onclick = () => { state.showAllInd = !state.showAllInd; renderIndustries(); };
   // 行业筛选：关键字 / 净额≥亿 / 涨幅≥%（同时作用于 TOP5 卡片与完整榜单）
   const g = state.indFilter;
@@ -465,11 +560,13 @@ function init() {
   ['ind-q', 'ind-net', 'ind-pct'].forEach(id => $('#' + id).addEventListener('input', () => { clearTimeout(indFilterTimer); indFilterTimer = setTimeout(bindInd, 120); }));
   $('#ind-reset').onclick = () => { $('#ind-q').value = ''; $('#ind-net').value = ''; $('#ind-pct').value = ''; bindInd(); };
   const f = state.filters;
-  const bind = (id, key, scale = 1) => { $(id).addEventListener('input', () => { const v = $(id).value; f[key] = v === '' ? null : (+v) * scale; scheduleFilter(); }); };
+  const bind = (id, key, scale = 1) => { $(id).addEventListener('input', () => { const v = $(id).value; f[key] = v === '' ? null : (+v) * scale; markFilterDirty(); scheduleFilter(); }); };
   bind('#f-pct-min', 'pctMin'); bind('#f-pct-max', 'pctMax'); bind('#f-lb', 'lb'); bind('#f-amt', 'amt', 1e8);
   bind('#f-ltsz-min', 'ltszMin', 1e8); bind('#f-ltsz-max', 'ltszMax', 1e8);
-  $('#f-netpos').addEventListener('change', e => { f.netPos = e.target.checked; scheduleFilter(); });
-  $('#f-reset').onclick = () => { $('#f-pct-min').value = ''; $('#f-pct-max').value = ''; $('#f-lb').value = ''; $('#f-amt').value = ''; $('#f-ltsz-min').value = ''; $('#f-ltsz-max').value = ''; $('#f-netpos').checked = false; Object.assign(f, { pctMin: null, pctMax: null, lb: null, amt: null, ltszMin: null, ltszMax: null, netPos: false }); renderStocks(); };
+  $('#f-netpos').addEventListener('change', e => { f.netPos = e.target.checked; markFilterDirty(); scheduleFilter(); });
+  $('#f-reset').onclick = () => { $('#f-pct-min').value = ''; $('#f-pct-max').value = ''; $('#f-lb').value = ''; $('#f-amt').value = ''; $('#f-ltsz-min').value = ''; $('#f-ltsz-max').value = ''; $('#f-netpos').checked = false; Object.assign(f, { pctMin: null, pctMax: null, lb: null, amt: null, ltszMin: null, ltszMax: null, netPos: false }); markFilterDirty(); renderStocks(); };
+  $('#f-save').onclick = saveFilter;
+  $('#f-clear-saved').onclick = clearSavedFilter;
   $('#date').addEventListener('change', e => { state.date = e.target.value; loadIndustries(); });   // 保留已选行业
   hoverBindings();
   checkServerVersion();
@@ -477,10 +574,11 @@ function init() {
   setInterval(loadAutoExport, 60000);   // 定时导出状态每 60s 刷新（到点后能看到「今日已完成」）
   const setTopbarH = () => document.documentElement.style.setProperty('--topbar-h', $('.topbar').offsetHeight + 'px');
   window.addEventListener('resize', setTopbarH); setTopbarH();
+  await loadSavedFilter();
   loadCalendar(false);
 }
 
-const API_VERSION = 4;
+const API_VERSION = 6;
 // ---------- 定时导出状态胶囊（页头） ----------
 // 状态来自 /api/status 的 auto_export：今日已完成 / 等待中（显示下次触发时间）/ 进行中 / 今日失败；点击立即执行一次
 const triggerName = t => ({ schedule: '定时触发', startup: '启动补导', manual: '手动触发' }[t] || t);
